@@ -61,7 +61,11 @@ export class TaskHandler<
             this.pendingTasks.push(task);
         }
 
-        this.processQueue();
+        // Not awaited: the caller only waits until the task is stored. Without the catch, a storage
+        // call failing during the run would be an unhandled rejection.
+        this.processQueue().catch((error) => {
+            this.settings.defaultLogger!.error('Task queue processing failed.', error);
+        });
         return id;
     }
 
@@ -92,7 +96,13 @@ export class TaskHandler<
             while (!this.isPaused.getV() && this.pendingTasks.length > 0) {
                 const nextTask = this.pendingTasks.shift();
                 if (!nextTask) continue;
-                await this.runTask(nextTask);
+                try {
+                    await this.runTask(nextTask);
+                } catch (error) {
+                    // runTask() handles errors of the task itself, so this is usually a failed storage
+                    // call. The task keeps its stored status; the next tasks still run.
+                    this.settings.defaultLogger!.error(`Task ID ${nextTask.id} could not be processed; it keeps its stored status.`, error);
+                }
             }
         } finally {
             this.processing = false;
@@ -101,72 +111,111 @@ export class TaskHandler<
     }
 
     protected async runTask(task: TaskData) {
-        const logger = task.execOptions?.storeLogs ? new this.settings.persistentLogger!(task.id) : this.settings.defaultLogger! as TaskHandler.TaskLoggerLike;
+        const defaultLogger = this.settings.defaultLogger!;
         const fn = this.tasks[task.fn];
 
         if (!fn) {
-            logger.warn(`Task function "${task.fn}" not registered.`);
+            // E.g. a task stored by an older version whose function was renamed or removed. Left
+            // pending, it would be loaded and skipped again on every queue run.
+            defaultLogger.warn(`Task function "${task.fn}" not registered.`);
+            task.status = 'failed';
+            task.finished_at = Date.now();
+            task.result = null;
+            task.message = `Task function "${task.fn}" is not registered.`;
+            await this.storage.updateTask(task);
             return;
         }
 
-        try {
-            if (fn.isStepBased) {
+        // "paused": a step-based task continues from its saved state. "running": the process
+        // stopped while the task ran (see Settings.storeRunningStatus).
+        const storedStatus = task.status;
 
-                let state = { data: {}, nextStepToExecute: 0 };
+        task.status = 'running';
+        if (this.settings.storeRunningStatus) {
+            await this.storage.updateTask(task);
+        }
 
-                const wasPaused = task.status === 'paused';
-
-                if (wasPaused) {
-
-                    const pausedState = await this.storage.loadPausedTaskState(task.id);
-                    if (!pausedState) {
-                        throw new Error(`Paused state for task ID ${task.id} not found.`);
-                    }
-                    state = pausedState;
-
-                    logger.info(`Resuming paused task ID ${task.id} from step ${pausedState.nextStepToExecute}...`);
+        let logger: TaskHandler.TaskLoggerLike = defaultLogger;
+        if (task.execOptions?.storeLogs) {
+            if (!this.settings.persistentLogger) {
+                defaultLogger.warn(`Task ID ${task.id} should store its logs, but no persistentLogger is configured; using the default logger.`);
+            } else {
+                try {
+                    logger = new this.settings.persistentLogger(task.id);
+                } catch (error) {
+                    defaultLogger.error(`Task ID ${task.id}: creating the persistent logger failed; using the default logger.`, error);
                 }
+            }
+        }
 
-                task.status = 'running';
-                const result = await (fn as TaskHandler.StepBasedTaskFn)(task.args, logger, state, this.isPaused);
+        try {
+            try {
+                if (fn.isStepBased) {
 
-                if (result.paused) {
-                    task.status = 'paused';
-                    await this.storage.savePausedTaskState(task.id, state);
-                    logger.info(`Task ID ${task.id} paused at step ${state.nextStepToExecute}.`);
-                } else {
-                    if (wasPaused) {
-                        await this.storage.deletePausedTaskState(task.id);
+                    let state: TaskHandler.TempPausedTaskState = { data: {}, nextStepToExecute: 0 };
+                    let hasSavedState = false;
+
+                    if (storedStatus === 'paused' || storedStatus === 'running') {
+                        const savedState = await this.storage.loadPausedTaskState(task.id);
+                        if (savedState) {
+                            state = savedState;
+                            hasSavedState = true;
+                            logger.info(`Resuming ${storedStatus === 'paused' ? 'paused' : 'interrupted'} task ID ${task.id} from step ${savedState.nextStepToExecute}...`);
+                        } else if (storedStatus === 'paused') {
+                            throw new Error(`Paused state for task ID ${task.id} not found.`);
+                        }
                     }
+
+                    if (storedStatus === 'running' && !hasSavedState) {
+                        logger.warn(`Task ID ${task.id} was interrupted while running; starting it again.`);
+                    }
+
+                    const result = await (fn as TaskHandler.StepBasedTaskFn)(task.args, logger, state, this.isPaused);
+
+                    if (result.paused) {
+                        task.status = 'paused';
+                        await this.storage.savePausedTaskState(task.id, state);
+                        logger.info(`Task ID ${task.id} paused at step ${state.nextStepToExecute}.`);
+                    } else {
+                        if (hasSavedState) {
+                            await this.storage.deletePausedTaskState(task.id);
+                        }
+                        task.status = result.success ? 'completed' : 'failed';
+                        task.finished_at = Date.now();
+                        task.result = result.success ? result.data : null;
+                        task.message = result.message || null;
+                    }
+
+                } else {
+                    if (storedStatus === 'running') {
+                        logger.warn(`Task ID ${task.id} was interrupted while running; starting it again.`);
+                    }
+
+                    const result = await fn(task.args, logger);
                     task.status = result.success ? 'completed' : 'failed';
                     task.finished_at = Date.now();
                     task.result = result.success ? result.data : null;
                     task.message = result.message || null;
+
                 }
-
-            } else {
-                task.status = 'running';
-                const result = await fn(task.args, logger);
-                task.status = result.success ? 'completed' : 'failed';
+            } catch (error) {
+                task.status = 'failed';
                 task.finished_at = Date.now();
-                task.result = result.success ? result.data : null;
-                task.message = result.message || null;
-
+                task.result = null;
+                task.message = null;
+                logger.error('Task execution failed.', error);
             }
-        } catch (error) {
-            task.status = 'failed';
-            task.finished_at = Date.now();
-            task.result = null;
-            task.message = null;
-            logger.error('Task execution failed.', error);
-        }
 
-        await this.storage.updateTask(task);
-        
-        // @ts-ignore
-        if (logger.type === 'persistent') {
-            // @ts-ignore
-            await logger.close();
+            await this.storage.updateTask(task);
+        } finally {
+            // Closed even when storing the result failed, so the log file isn't left open.
+            if ('type' in logger && logger.type === 'persistent') {
+                try {
+                    await logger.close();
+                } catch (error) {
+                    defaultLogger.error(`Task ID ${task.id}: closing the persistent logger failed.`, error);
+                }
+            }
         }
     }
 
@@ -405,6 +454,16 @@ export namespace TaskHandler {
         storage: StorageDriver;
         defaultLogger?: BasicTaskLoggerLike;
         persistentLogger?: PersistentTaskLoggerConstructorLike;
+        /**
+         * Store the "running" status before a task starts, so that `getTask()` and the storage can
+         * tell a running task from a queued one. Off by default: the stored status then goes from
+         * "pending" straight to "completed" or "failed".
+         *
+         * When enabled, `loadPausedOrPendingTasks()` must also return tasks stored as "running".
+         * After a restart those are the tasks the process stopped while they ran: they run again,
+         * and a step-based task continues from its last saved pause.
+         */
+        storeRunningStatus?: boolean;
     }
 
 
